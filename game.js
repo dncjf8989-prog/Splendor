@@ -786,8 +786,11 @@ function seatRecordLine(seat) {
   if (!G) return '';
   const count = String(G.playerCount || G.players.length);
   const online = !!(window.NET && NET.mode === 'online');
-  // 싱글은 전적을 남기지 않으므로 보여줄 것도 없다.
-  if (!online) return '';
+  if (!online) {
+    // AI 대전: 내 패널에만 이 브라우저의 AI 대전 전적을 붙인다. AI 자리에는 보여줄 것이 없다.
+    if (!(window.NET && NET.mode === 'single') || seat !== HUMAN_SEAT) return '';
+    return recordLineHtml('AI 대전', count, localRecordOf('single', count));
+  }
   const shared = boardRecordOf(seat, count);
   if (shared) return recordLineHtml('온라인', count, shared);
   // 전체 기록을 아직 못 불러왔으면 적어도 내 것은 보여준다.

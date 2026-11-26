@@ -882,6 +882,9 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
   border-color: var(--accent);
   font-weight: 700;
 }
+/* 온라인 대전 | AI 대전 탭은 인원 탭보다 한 단계 위라는 것이 보이게 크게 둔다 */
+.stats-modes { margin-bottom: 4px; }
+.stats-modes .stats-tab { padding: 8px 18px; font-size: 14px; font-weight: 700; }
 
 .stats-chips {
   display: flex;

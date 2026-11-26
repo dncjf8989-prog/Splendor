@@ -143,8 +143,13 @@ function statsOpponents() {
 // 같은 판을 두 번 세지 않는다.
 function maybeRecordResult() {
   if (!G || !G.gameOver || !G.gameId) return;
-  // 싱글(AI 상대)은 전적에 넣지 않는다. 사람끼리 둔 판만 센다.
-  if (!window.NET || NET.mode !== 'online') return;
+  if (!window.NET) return;
+  // AI 대전(싱글)은 따로 센다. 이 브라우저에만 쌓고 랭킹과 서버에는 올리지 않는다.
+  if (NET.mode === 'single') {
+    statsRecordSingle();
+    return;
+  }
+  if (NET.mode !== 'online') return;
 
   const s = statsLoad();
   if (STATS.lastRecordedGameId === G.gameId || s.lastRecordedGameId === G.gameId) {
@@ -177,6 +182,84 @@ function maybeRecordResult() {
     boardSaveGame(dbGameRecord());
   }
   renderStatsPanel();
+}
+
+// ============ AI 대전(싱글) 전적 ============
+// 합계는 totals.single[인원]에, 판 하나하나는 최근 목록에 남긴다. 온라인과 달리 서버에는 올리지 않으므로
+// 이 브라우저에만 쌓이고 랭킹에도 들어가지 않는다 (AI 를 이긴 것까지 섞으면 순위가 뜻이 없다).
+// 끝까지 둔 판만 센다: 두던 판을 접고 새 게임을 눌러도 패로 치지 않는다.
+const AI_GAMES_KEY = 'splendorLiteAiGames';
+const AI_GAMES_MAX = 50; // 판 목록에 남겨 두는 판 수 (합계는 따로라 이보다 많아도 된다)
+
+function statsValidAiGame(g) {
+  return (
+    !!g &&
+    typeof g === 'object' &&
+    typeof g.id === 'string' &&
+    [2, 3, 4].includes(g.n) &&
+    (g.r === 'w' || g.r === 'l' || g.r === 'd') &&
+    Number.isFinite(g.at)
+  );
+}
+
+// 저장된 목록은 믿지 않는다. 모양이 안 맞으면 버린다.
+function statsAiGames() {
+  const list = statsReadJson(AI_GAMES_KEY, []);
+  return Array.isArray(list) ? list.filter(statsValidAiGame) : [];
+}
+
+function statsRecordSingle() {
+  const s = statsLoad();
+  if (STATS.lastRecordedGameId === G.gameId || s.lastRecordedGameId === G.gameId) {
+    STATS.lastRecordedGameId = G.gameId;
+    return;
+  }
+  const result = statsMyResult();
+  if (!result) return;
+
+  const count = G.playerCount || G.players.length;
+  if (!s.totals.single) s.totals.single = {};
+  statsBucket(s.totals.single, count)[result] += 1;
+  s.lastRecordedGameId = G.gameId;
+  STATS.lastRecordedGameId = G.gameId;
+  statsSave(s);
+
+  // 판 하나하나. 점수는 내 점수와 상대(AI) 중 가장 높은 점수.
+  const me = G.players[HUMAN_SEAT];
+  const others = G.players.filter((p, i) => i !== HUMAN_SEAT);
+  const list = statsAiGames().filter((x) => x.id !== G.gameId);
+  list.unshift({
+    id: G.gameId,
+    at: Date.now(),
+    n: count,
+    r: result,
+    s: me ? me.points || 0 : 0,
+    o: others.reduce((m, p) => Math.max(m, p.points || 0), 0),
+    f: (G.startIndex || 0) === HUMAN_SEAT ? 1 : 0, // 내가 선공이었나
+    opp: others.map((p) => String(p.name || 'AI').slice(0, 12)),
+  });
+  list.length = Math.min(list.length, AI_GAMES_MAX);
+  statsWriteJson(AI_GAMES_KEY, list);
+  renderStatsPanel();
+}
+
+// 최근 판 표(statsRecentTableHtml)가 쓰는 모양으로 바꾼다. 인원 탭(filter)을 따르고 최신순.
+function statsAiRecentRows(filter, limit) {
+  const max = Number.isInteger(limit) && limit > 0 ? limit : 10;
+  return statsAiGames()
+    .filter((g) => !filter || filter === 'all' || String(g.n) === String(filter))
+    .sort((a, b) => b.at - a.at)
+    .slice(0, max)
+    .map((g) => ({
+      at: g.at,
+      n: g.n,
+      r: g.r,
+      ab: 0,
+      first: g.f === 1 ? true : g.f === 0 ? false : null,
+      myScore: Number.isFinite(g.s) && g.s >= 0 ? g.s : null,
+      oppScore: Number.isFinite(g.o) && g.o >= 0 ? g.o : null,
+      opp: Array.isArray(g.opp) && g.opp.length ? g.opp.map((x) => String(x).slice(0, 12)) : ['AI'],
+    }));
 }
 
 // 대전이 중도에 끝난 경우의 기록. 나간 사람은 패('l'), 남은 사람은 승('w').
@@ -312,10 +395,13 @@ function statsRecentHtml(f) {
     return `<div class="stats-empty-box stats-recent-empty">${msg}</div>`;
   }
   const rows = boardRecent(BOARD.rawGames, statsProfile().id, f, STATS_RECENT_N);
-  if (!rows.length) {
-    const what = f === 'all' ? '' : `${f}인 `;
-    return `<div class="stats-empty-box stats-recent-empty">${what}온라인 대전 기록이 아직 없습니다.</div>`;
-  }
+  return statsRecentTableHtml(rows, `${f === 'all' ? '' : `${f}인 `}온라인 대전 기록이 아직 없습니다.`);
+}
+
+// 최근 판 요약, 승패 칸, 표. 온라인(서버 판 기록)과 AI 대전(이 브라우저)이 같이 쓴다.
+// rows: [{ at, n, r, ab, first, myScore, oppScore, opp: [이름...] }] 최신순
+function statsRecentTableHtml(rows, emptyMsg) {
+  if (!rows.length) return `<div class="stats-empty-box stats-recent-empty">${escapeHtml(emptyMsg)}</div>`;
 
   const cnt = { w: 0, l: 0, d: 0 };
   rows.forEach((r) => (cnt[r.r] += 1));
@@ -369,11 +455,90 @@ function statsGroupRowHtml() {
     </div>`;
 }
 
+// 전적 창이 보여 줄 대전 종류. 사람이 탭을 누르기 전에는 지금 하고 있는 게임을 따른다
+// (AI 대전 중이면 AI 대전, 그 밖에는 온라인 대전).
+let statsMode = null; // null | 'online' | 'ai'
+function statsModeNow() {
+  if (statsMode) return statsMode;
+  return window.APP && APP.started && window.NET && NET.mode === 'single' ? 'ai' : 'online';
+}
+
+// 닉네임 줄, 대전 종류 탭, 인원 탭. 두 종류가 같이 쓴다.
+function statsHeadHtml(mode, f) {
+  const modes = [['online', '온라인 대전'], ['ai', 'AI 대전']]
+    .map(([key, label]) => `<button class="stats-tab${mode === key ? ' active' : ''}" data-stats-mode="${key}">${label}</button>`)
+    .join('');
+  const tabs = [['all', '전체'], ['2', '2인'], ['3', '3인'], ['4', '4인']]
+    .map(([key, label]) => `<button class="stats-tab${f === key ? ' active' : ''}" data-stats-filter="${key}">${label}</button>`)
+    .join('');
+  return `
+    <div class="stats-name-row">
+      <label for="nickInput">내 닉네임</label>
+      <input id="nickInput" maxlength="12" placeholder="플레이어 1" value="${escapeHtml(statsGetName())}">
+      <button data-stats-act="saveName">저장</button>
+    </div>
+
+    <div class="stats-tabs stats-modes">${modes}</div>
+    <div class="stats-tabs">${tabs}</div>`;
+}
+
+// 인원별 한 줄 요약 (전체 탭에서만)
+function statsChipsHtml(totals, f) {
+  if (f !== 'all') return '';
+  const chips = ['2', '3', '4']
+    .map((n) => {
+      const rec = statsSum(totals, n);
+      const sum = statsSummary(rec);
+      if (!sum.total) return '';
+      return `<span class="stats-chip">${n}인 <strong>${sum.total}전</strong> ${rec.w}승 ${rec.l}패 ${sum.rateText}%</span>`;
+    })
+    .filter(Boolean)
+    .join('');
+  return chips ? `<div class="stats-chips">${chips}</div>` : '';
+}
+
+function statsBigHtml(all, allSum) {
+  return `<div class="stats-big">
+        <span class="stats-big-num">${allSum.total}</span><span class="stats-big-label">전</span>
+        <span class="stats-big-num stats-w">${all.w}</span><span class="stats-big-label">승</span>
+        <span class="stats-big-num stats-l">${all.l}</span><span class="stats-big-label">패</span>
+        <span class="stats-big-num">${all.d}</span><span class="stats-big-label">무</span>
+      </div>`;
+}
+
+// AI 대전 탭: 합계, 인원별, 최근 10경기. 랭킹과 상대별 전적은 사람끼리 둔 판의 것이라 없다.
+function statsAiPanelHtml(s, f) {
+  const totals = s.totals.single || {};
+  const all = statsSum(totals, f);
+  const allSum = statsSummary(all);
+  return `${statsHeadHtml('ai', f)}
+
+    <div class="stats-overall">
+      ${statsBigHtml(all, allSum)}
+      <div class="stats-sub">승률 ${allSum.rateText}% · AI 대전(연습)만 셉니다</div>
+      <div class="stats-sub stats-src">이 브라우저에만 저장되고 랭킹에는 들어가지 않습니다</div>
+      ${statsChipsHtml(totals, f)}
+    </div>
+
+    <div class="stats-section-label">최근 ${STATS_RECENT_N}경기<span class="stats-hint">내가 둔 AI 대전${f === 'all' ? '' : `, ${f}인만`}</span></div>
+    ${statsRecentTableHtml(statsAiRecentRows(f, STATS_RECENT_N), `${f === 'all' ? '' : `${f}인 `}AI 대전 기록이 아직 없습니다. 연습 판을 끝까지 두면 쌓입니다.`)}
+
+    <div class="stats-footer">
+      <span class="stats-note">AI 대전 전적은 판을 <b>끝까지 둔 경우에만</b> 쌓입니다. 두던 판을 접고 새 게임을 눌러도 패로 세지 않습니다.
+      브라우저 데이터를 지우거나 다른 기기·브라우저에서 열면 따로 쌓입니다.
+      온라인 대전의 전적과 랭킹에는 섞이지 않습니다.</span>
+    </div>`;
+}
+
 function renderStatsPanel() {
   const el = document.getElementById('statsBody');
   if (!el) return;
   const s = statsLoad();
   const f = statsFilter;
+  if (statsModeNow() === 'ai') {
+    el.innerHTML = statsAiPanelHtml(s, f);
+    return;
+  }
 
   // 숫자의 출처를 한 곳으로 모은다. 랭킹과 같은 판 기록(서버)을 쓰고,
   // 서버에 닿지 못했을 때만 이 브라우저에 쌓인 값을 임시로 보여준다.
@@ -397,25 +562,6 @@ function renderStatsPanel() {
     missing > 0
       ? `<div class="stats-warn stats-miss">이 브라우저에는 ${missing}판이 더 있습니다. 서버에 못 올라간 판일 수 있습니다. <a href="check.html" target="_blank" rel="noopener">맞춰보기</a></div>`
       : '';
-
-  const tabs = [['all', '전체'], ['2', '2인'], ['3', '3인'], ['4', '4인']]
-    .map(([key, label]) => `<button class="stats-tab${f === key ? ' active' : ''}" data-stats-filter="${key}">${label}</button>`)
-    .join('');
-
-  // 인원별 한 줄 요약 (전체 탭에서만)
-  let byCount = '';
-  if (f === 'all') {
-    const chips = ['2', '3', '4']
-      .map((n) => {
-        const rec = statsSum(totals, n);
-        const sum = statsSummary(rec);
-        if (!sum.total) return '';
-        return `<span class="stats-chip">${n}인 <strong>${sum.total}전</strong> ${rec.w}승 ${rec.l}패 ${sum.rateText}%</span>`;
-      })
-      .filter(Boolean)
-      .join('');
-    if (chips) byCount = `<div class="stats-chips">${chips}</div>`;
-  }
 
   // 상대별 전적은 2인 기록뿐이므로 3인/4인 탭에서는 표 대신 안내를 둔다.
   let oppSection;
@@ -450,26 +596,14 @@ function renderStatsPanel() {
     oppSection = `<table class="stats-table opp-table"><tbody>${oppRows}</tbody></table>`;
   }
 
-  el.innerHTML = `
-    <div class="stats-name-row">
-      <label for="nickInput">내 닉네임</label>
-      <input id="nickInput" maxlength="12" placeholder="플레이어 1" value="${escapeHtml(statsGetName())}">
-      <button data-stats-act="saveName">저장</button>
-    </div>
-
-    <div class="stats-tabs">${tabs}</div>
+  el.innerHTML = `${statsHeadHtml('online', f)}
 
     <div class="stats-overall">
-      <div class="stats-big">
-        <span class="stats-big-num">${allSum.total}</span><span class="stats-big-label">전</span>
-        <span class="stats-big-num stats-w">${all.w}</span><span class="stats-big-label">승</span>
-        <span class="stats-big-num stats-l">${all.l}</span><span class="stats-big-label">패</span>
-        <span class="stats-big-num">${all.d}</span><span class="stats-big-label">무</span>
-      </div>
-      <div class="stats-sub">승률 ${allSum.rateText}% · 온라인 대전만 셉니다 (싱글은 기록하지 않습니다)</div>
+      ${statsBigHtml(all, allSum)}
+      <div class="stats-sub">승률 ${allSum.rateText}% · 온라인 대전만 셉니다 (AI 대전은 위의 "AI 대전" 탭)</div>
       <div class="stats-sub stats-src${fromBoard ? '' : ' stats-src-local'}">${escapeHtml(srcNote)}</div>
       ${missNote}
-      ${byCount}
+      ${statsChipsHtml(totals, f)}
     </div>
 
     <div class="stats-section-label">최근 ${STATS_RECENT_N}경기<span class="stats-hint">내가 둔 온라인 대전${f === 'all' ? '' : `, ${f}인만`}</span></div>
@@ -495,6 +629,7 @@ function toggleStatsPanel(force) {
   if (!overlay) return;
   const show = force != null ? force : overlay.classList.contains('hidden');
   if (show) {
+    statsMode = null; // 열 때마다 지금 하고 있는 게임을 따른다 (탭을 누르면 그때부터는 누른 대로)
     renderStatsPanel();
     // 창을 열 때 그룹 기록을 한 번 불러온다. 매번 부르면 느리므로
     // 마지막으로 불러온 지 1분이 지났을 때만.
@@ -523,6 +658,12 @@ document.addEventListener('DOMContentLoaded', () => {
         renderStatsPanel();
         return;
       }
+      const modeEl = e.target.closest('[data-stats-mode]');
+      if (modeEl) {
+        statsMode = modeEl.dataset.statsMode === 'ai' ? 'ai' : 'online';
+        renderStatsPanel();
+        return;
+      }
       const tabEl = e.target.closest('[data-stats-filter]');
       if (tabEl) {
         statsFilter = tabEl.dataset.statsFilter;
@@ -544,7 +685,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (G && (!window.NET || NET.mode !== 'online')) {
           G.players[0].name = statsMyDisplayName();
         }
-        boardPublish(); // 순위표에 올라간 이름도 갱신
+        // 순위표의 이름은 판 기록에 적힌 이름이라 다음 판부터 저절로 바뀐다 (따로 올릴 것이 없다)
         renderStatsPanel();
         render();
       }
